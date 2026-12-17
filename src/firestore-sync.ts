@@ -1,125 +1,190 @@
-import { initializeApp, getApps } from 'firebase/app';
-import { getFirestore, collection, doc, getDoc, setDoc, writeBatch, serverTimestamp } from 'firebase/firestore';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { initializeApp, getApps } from 'firebase/app';
+import { getFirestore, doc, getDoc, setDoc } from 'firebase/firestore';
+import Database from 'better-sqlite3';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+// Firestore hard limit: 1 MiB per document (1,048,576 bytes).
+// The old code stored the WHOLE database in ONE document
+// (backups/database_state). Once the data grew past ~1 MiB every
+// backup failed silently and, on an ephemeral filesystem (Cloud Run /
+// AI Studio), a restart restored the last old snapshot: new reports
+// appeared "not saved" ("sembra pieno").
+// Fix: store the JSON snapshot split into chunk documents of
+// <= 700k characters each, plus a small manifest document.
+// Legacy single-document backups are still readable.
 
-// Read Firebase config
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-let firebaseConfig: any = {};
+const CHUNK_CHARS = 700_000;
+let firestoreDb: any = null;
+let quotaExhaustedUntil = 0;
+let syncTimeout: NodeJS.Timeout | null = null;
 
-if (fs.existsSync(configPath)) {
-  firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-} else if (process.env.FIREBASE_CONFIG) {
+export interface CloudSyncStatus {
+  configured: boolean;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  quotaPausedUntil: string | null;
+  lastSnapshotBytes: number | null;
+  lastChunks: number | null;
+}
+const status: CloudSyncStatus = {
+  configured: fs.existsSync(configPath),
+  lastAttemptAt: null, lastSuccessAt: null, lastError: null,
+  quotaPausedUntil: null, lastSnapshotBytes: null, lastChunks: null,
+};
+export function getCloudSyncStatus(): CloudSyncStatus {
+  return { ...status, configured: fs.existsSync(configPath),
+    quotaPausedUntil: quotaExhaustedUntil > Date.now() ? new Date(quotaExhaustedUntil).toISOString() : null };
+}
+
+function getFirestoreInstance() {
+  if (firestoreDb) return firestoreDb;
   try {
-    firebaseConfig = JSON.parse(process.env.FIREBASE_CONFIG);
-    console.log('[Firestore Sync] Using Firebase config from FIREBASE_CONFIG environment variable.');
-  } catch (e) {
-    console.error('[Firestore Sync] Failed to parse FIREBASE_CONFIG environment variable.');
+    if (fs.existsSync(configPath)) {
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const apps = getApps();
+      const app = apps.length > 0 ? apps[0] : initializeApp({
+        apiKey: config.apiKey, authDomain: config.authDomain,
+        projectId: config.projectId, storageBucket: config.storageBucket,
+        messagingSenderId: config.messagingSenderId, appId: config.appId,
+      });
+      firestoreDb = getFirestore(app, config.firestoreDatabaseId || undefined);
+      return firestoreDb;
+    }
+    status.lastError = 'firebase-applet-config.json mancante: backup cloud non attivo';
+  } catch (e: any) {
+    status.lastError = `Init Firebase fallita: ${e?.message || e}`;
+    console.error('[FirestoreSync] Failed to initialize Firebase:', e);
   }
-} else {
-  console.warn('[Firestore Sync] firebase-applet-config.json not found and FIREBASE_CONFIG env var is missing!');
-  // Fallback to individual env vars if available
-  firebaseConfig = {
-    apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY,
-    authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN,
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID,
-    storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET,
-    messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || process.env.FIREBASE_MESSAGING_SENDER_ID,
-    appId: process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID,
-    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)'
-  };
+  return null;
 }
 
-// Initialize Firebase Client
-let app;
-if (!getApps().length) {
-  app = initializeApp(firebaseConfig);
-} else {
-  app = getApps()[0];
-}
-
-const firestore = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
-
-export async function downloadDbFromFirestore(dbPath: string) {
+function restoreTables(dbPath: string, tables: Record<string, any[]>): void {
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const sqlite = new Database(dbPath);
   try {
-    console.log('[Firestore Sync] Checking for existing database backup...');
-    const metadataRef = doc(firestore, 'sqlite_backup', 'metadata');
-    const metadataDoc = await getDoc(metadataRef);
-    
-    if (!metadataDoc.exists()) {
-      console.log('[Firestore Sync] No backup found in Firestore.');
-      return false;
-    }
-    
-    const chunksCount = metadataDoc.data()?.chunks || 0;
-    console.log(`[Firestore Sync] Found backup with ${chunksCount} chunks. Downloading...`);
-    
-    let base64 = '';
-    for (let i = 0; i < chunksCount; i++) {
-      const chunkRef = doc(firestore, 'sqlite_backup', `chunk_${i}`);
-      const chunkDoc = await getDoc(chunkRef);
-      if (chunkDoc.exists()) {
-        base64 += chunkDoc.data()?.data || '';
+    sqlite.pragma('journal_mode = WAL');
+    sqlite.pragma('foreign_keys = OFF');
+    sqlite.transaction(() => {
+      for (const [tableName, rows] of Object.entries(tables)) {
+        try {
+          sqlite.prepare(`DELETE FROM "${tableName}"`).run();
+          if (Array.isArray(rows) && rows.length > 0) {
+            const keys = Object.keys(rows[0]);
+            const cols = keys.map(k => `"${k}"`).join(', ');
+            const placeholders = keys.map(() => '?').join(', ');
+            const stmt = sqlite.prepare(`INSERT OR REPLACE INTO "${tableName}" (${cols}) VALUES (${placeholders})`);
+            for (const row of rows) stmt.run(...keys.map(k => row[k] !== undefined ? row[k] : null));
+          }
+        } catch (tableErr) {
+          console.warn(`[FirestoreSync] Warning restoring table ${tableName}:`, tableErr);
+        }
       }
+    })();
+    sqlite.pragma('foreign_keys = ON');
+  } finally { sqlite.close(); }
+}
+
+export async function downloadDbFromFirestore(dbPath: string, force = false): Promise<boolean> {
+  try {
+    const db = getFirestoreInstance();
+    if (!db) return false;
+    const snap = await getDoc(doc(db, 'backups', 'database_state'));
+    if (!snap.exists()) { console.log('[FirestoreSync] No remote backup found.'); return false; }
+    const data = snap.data();
+    if (!data) return false;
+    let tables: Record<string, any[]> | null = null;
+    if (data.version === 2 && typeof data.chunks === 'number') {
+      let json = '';
+      for (let i = 0; i < data.chunks; i++) {
+        const c = await getDoc(doc(db, 'backups', `database_state_chunk_${i}`));
+        if (!c.exists()) throw new Error(`Chunk backup mancante: ${i}/${data.chunks}`);
+        json += c.data().data || '';
+      }
+      tables = JSON.parse(json);
+    } else if (data.tables) {
+      tables = data.tables; // legacy single-document backup
     }
-    
-    const buffer = Buffer.from(base64, 'base64');
-    fs.writeFileSync(dbPath, buffer);
-    console.log('[Firestore Sync] Database successfully restored from Firestore.');
+    if (!tables) return false;
+    restoreTables(dbPath, tables);
+    console.log('[FirestoreSync] Database restored from Firestore backup.');
     return true;
-  } catch (error) {
-    console.error('[Firestore Sync] Error downloading database:', error);
+  } catch (e: any) {
+    status.lastError = `Ripristino cloud fallito: ${e?.message || e}`;
+    console.error('[FirestoreSync] Error downloading DB from Firestore:', e);
     return false;
   }
 }
 
-export async function uploadDbToFirestore(dbPath: string) {
+export async function uploadDbToFirestore(dbPath: string, onBeforeUpload?: () => void): Promise<boolean> {
+  status.lastAttemptAt = new Date().toISOString();
   try {
-    if (!fs.existsSync(dbPath)) return;
-    
-    console.log('[Firestore Sync] Uploading database backup to Firestore...');
-    const buffer = fs.readFileSync(dbPath);
-    const base64 = buffer.toString('base64');
-    
-    // Firestore document size limit is 1MB. We chunk at ~800KB to be safe.
-    const chunkSize = 800000; 
-    const chunks = [];
-    for (let i = 0; i < base64.length; i += chunkSize) {
-      chunks.push(base64.slice(i, i + chunkSize));
+    if (onBeforeUpload) onBeforeUpload();
+    const dbInstance = getFirestoreInstance();
+    if (!dbInstance) return false;
+    if (!fs.existsSync(dbPath)) { status.lastError = 'Database locale non trovato'; return false; }
+
+    const sqlite = new Database(dbPath, { readonly: true });
+    const tablesList = ['clients','client_machines','technicians','articles','companies',
+      'reports','report_technicians','report_days','report_items',
+      'appointments','technician_events','settings'];
+    const tablesData: Record<string, any[]> = {};
+    for (const t of tablesList) {
+      try { tablesData[t] = sqlite.prepare(`SELECT * FROM "${t}"`).all(); }
+      catch { tablesData[t] = []; }
     }
-    
-    const batch = writeBatch(firestore);
-    const metadataRef = doc(firestore, 'sqlite_backup', 'metadata');
-    batch.set(metadataRef, { 
-      chunks: chunks.length, 
-      timestamp: serverTimestamp(),
-      sizeBytes: buffer.length
-    });
-    
+    sqlite.close();
+
+    const json = JSON.stringify(tablesData);
+    const chunks: string[] = [];
+    for (let i = 0; i < json.length; i += CHUNK_CHARS) chunks.push(json.slice(i, i + CHUNK_CHARS));
+    status.lastSnapshotBytes = Buffer.byteLength(json, 'utf8');
+    status.lastChunks = chunks.length;
+
+    // Write chunks first, manifest last: a reader never sees a
+    // manifest pointing at half-written chunks of a newer snapshot.
     for (let i = 0; i < chunks.length; i++) {
-      const chunkRef = doc(firestore, 'sqlite_backup', `chunk_${i}`);
-      batch.set(chunkRef, { data: chunks[i] });
+      await setDoc(doc(dbInstance, 'backups', `database_state_chunk_${i}`), { data: chunks[i], index: i });
     }
-    
-    await batch.commit();
-    console.log(`[Firestore Sync] Database backup uploaded successfully (${chunks.length} chunks).`);
-  } catch (error) {
-    console.error('[Firestore Sync] Error uploading database:', error);
+    await setDoc(doc(dbInstance, 'backups', 'database_state'), {
+      version: 2, chunks: chunks.length, bytes: status.lastSnapshotBytes,
+      updatedAt: new Date().toISOString(),
+    });
+    status.lastSuccessAt = new Date().toISOString();
+    status.lastError = null;
+    console.log(`[FirestoreSync] Backup uploaded: ${status.lastSnapshotBytes} bytes in ${chunks.length} chunk(s).`);
+    return true;
+  } catch (e: any) {
+    const errMsg = e?.message || String(e);
+    if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota limit exceeded') ||
+        errMsg.includes('resource-exhausted') || e?.code === 8 || e?.code === 'resource-exhausted') {
+      quotaExhaustedUntil = Date.now() + 3600 * 1000;
+      status.lastError = 'Quota gratuita Firestore esaurita: backup cloud in pausa 1 ora';
+      console.warn('[FirestoreSync] Firestore daily free quota exceeded. Cloud backup paused for 1 hour.');
+    } else {
+      status.lastError = `Backup cloud fallito: ${errMsg}`;
+      console.error('[FirestoreSync] Error uploading DB to Firestore:', e);
+    }
+    return false;
   }
 }
 
-let syncTimeout: NodeJS.Timeout | null = null;
-
-export function scheduleDbSync(dbPath: string) {
-  if (syncTimeout) {
-    clearTimeout(syncTimeout);
-  }
+export function scheduleDbSync(dbPath: string, onBeforeUpload?: () => void) {
+  if (Date.now() < quotaExhaustedUntil) return;
+  if (syncTimeout) clearTimeout(syncTimeout);
   syncTimeout = setTimeout(() => {
-    uploadDbToFirestore(dbPath);
-    syncTimeout = null;
-  }, 5000); // Sync 5 seconds after the last change
+    uploadDbToFirestore(dbPath, onBeforeUpload).catch(e => console.error('[FirestoreSync] Scheduled sync error:', e));
+  }, 2000);
+}
+
+export async function forceSyncDbToFirestore(dbPath: string, onBeforeUpload?: () => void): Promise<boolean> {
+  if (Date.now() < quotaExhaustedUntil) {
+    status.lastError = 'Quota gratuita Firestore esaurita: backup cloud in pausa';
+    console.warn('[FirestoreSync] Cloud sync skipped: quota exhausted.');
+    return false;
+  }
+  return uploadDbToFirestore(dbPath, onBeforeUpload);
 }

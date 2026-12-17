@@ -6,12 +6,16 @@ import {
   Upload, 
   Download, 
   Trash2, 
-  ArrowRight 
+  ArrowRight,
+  Database,
+  RotateCcw
 } from 'lucide-react';
 import { Company } from '../types';
 import { translations, Language } from '../translations';
 import { Button, Input } from './UI';
 import { CompaniesList } from './Lists';
+import { StorageWidget } from './StorageWidget';
+import { DropboxSettings } from './DropboxSettings';
 import { cn } from '../types';
 
 export const Settings = ({ 
@@ -30,6 +34,8 @@ export const Settings = ({
   onEditCompany, 
   onDeleteCompany, 
   onSync,
+  onReloadLocalData,
+  onClearCache,
   setConfirmConfig,
   setAlertConfig
 }: { 
@@ -48,12 +54,15 @@ export const Settings = ({
   onEditCompany: (c: Company) => void, 
   onDeleteCompany: (id: number) => void, 
   onSync: () => Promise<void>,
+  onReloadLocalData?: () => Promise<void>,
+  onClearCache?: () => void,
   setConfirmConfig: (config: any) => void,
   setAlertConfig: (config: any) => void
 }) => {
   const [password, setPassword] = useState('');
   const [isAuth, setIsAuth] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isLocalReloading, setIsLocalReloading] = useState(false);
   const t = (key: keyof typeof translations['it']) => translations[language][key];
 
   const handleRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -155,7 +164,18 @@ export const Settings = ({
         </section>
 
         <section className="flex flex-col gap-3">
+          <h2 className="text-xs font-bold uppercase text-slate-400 tracking-wider ml-1">{t('storage_space')}</h2>
+          <StorageWidget language={language} setAlertConfig={setAlertConfig} />
+        </section>
+
+        <section className="flex flex-col gap-3">
+          <h2 className="text-xs font-bold uppercase text-slate-400 tracking-wider ml-1">Dropbox e server (mobile)</h2>
+          <DropboxSettings setAlertConfig={setAlertConfig} />
+        </section>
+
+        <section className="flex flex-col gap-3">
           <h2 className="text-xs font-bold uppercase text-slate-400 tracking-wider ml-1">{t('data')}</h2>
+
           <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 flex flex-col gap-4">
             <button 
               onClick={async () => {
@@ -198,6 +218,42 @@ export const Settings = ({
               <ArrowRight size={16} className="text-slate-300" />
             </button>
 
+            {onReloadLocalData && (
+              <>
+                <div className="h-px bg-slate-100 dark:bg-slate-800" />
+                <button 
+                  onClick={async () => {
+                    if (isLocalReloading) return;
+                    setIsLocalReloading(true);
+                    try {
+                      await onReloadLocalData();
+                    } catch (e) {
+                      console.error('Local reload failed:', e);
+                    } finally {
+                      setIsLocalReloading(false);
+                    }
+                  }}
+                  disabled={isLocalReloading}
+                  className="flex items-center justify-between text-left group"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="p-2 bg-amber-50 dark:bg-amber-950/30 rounded-lg group-hover:bg-amber-100 dark:group-hover:bg-amber-900/40 transition-colors">
+                      {isLocalReloading ? (
+                        <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+                      ) : (
+                        <Database size={20} className="text-amber-500" />
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-sm font-bold text-amber-600 dark:text-amber-400">{t('sync_local_title')}</p>
+                      <p className="text-xs text-slate-500">{t('sync_local_desc')}</p>
+                    </div>
+                  </div>
+                  <ArrowRight size={16} className="text-slate-300" />
+                </button>
+              </>
+            )}
+
             <div className="h-px bg-slate-100 dark:bg-slate-800" />
 
             <button onClick={onBackup} className="flex items-center justify-between text-left group">
@@ -230,6 +286,24 @@ export const Settings = ({
             </label>
 
             <div className="h-px bg-slate-100 dark:bg-slate-800" />
+
+            {onClearCache && (
+              <>
+                <button onClick={onClearCache} className="flex items-center justify-between text-left group">
+                  <div className="flex items-center gap-3">
+                    <div className="p-2 bg-amber-50 dark:bg-amber-950/30 rounded-lg group-hover:bg-amber-100 dark:group-hover:bg-amber-900/40 transition-colors">
+                      <RotateCcw size={20} className="text-amber-500" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-bold text-amber-600 dark:text-amber-400">Svuota Cache (Conserva Utente)</p>
+                      <p className="text-xs text-slate-500">Cancella la cache locale mantenendo attivo l'utente loggato</p>
+                    </div>
+                  </div>
+                  <ArrowRight size={16} className="text-slate-300" />
+                </button>
+                <div className="h-px bg-slate-100 dark:bg-slate-800" />
+              </>
+            )}
 
             <button onClick={onReset} className="flex items-center justify-between text-left group">
               <div className="flex items-center gap-3">

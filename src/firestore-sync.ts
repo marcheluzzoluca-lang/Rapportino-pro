@@ -3,6 +3,7 @@ import path from 'path';
 import { initializeApp, getApps } from 'firebase/app';
 import { getFirestore, doc, getDoc, setDoc } from 'firebase/firestore';
 import Database from 'better-sqlite3';
+import { decideUpload, chunkDocId, newGeneration } from './sync-guard.ts';
 
 // Firestore hard limit: 1 MiB per document (1,048,576 bytes).
 // The old code stored the WHOLE database in ONE document
@@ -19,6 +20,7 @@ const CHUNK_CHARS = 700_000;
 let firestoreDb: any = null;
 let quotaExhaustedUntil = 0;
 let syncTimeout: NodeJS.Timeout | null = null;
+let lastSyncedUpdatedAt: string | null = null;
 
 export interface CloudSyncStatus {
   configured: boolean;
@@ -28,14 +30,17 @@ export interface CloudSyncStatus {
   quotaPausedUntil: string | null;
   lastSnapshotBytes: number | null;
   lastChunks: number | null;
+  lastSyncedUpdatedAt: string | null;
+  conflict: string | null;
 }
 const status: CloudSyncStatus = {
   configured: fs.existsSync(configPath),
   lastAttemptAt: null, lastSuccessAt: null, lastError: null,
   quotaPausedUntil: null, lastSnapshotBytes: null, lastChunks: null,
+  lastSyncedUpdatedAt: null, conflict: null,
 };
 export function getCloudSyncStatus(): CloudSyncStatus {
-  return { ...status, configured: fs.existsSync(configPath),
+  return { ...status, configured: fs.existsSync(configPath), lastSyncedUpdatedAt,
     quotaPausedUntil: quotaExhaustedUntil > Date.now() ? new Date(quotaExhaustedUntil).toISOString() : null };
 }
 
@@ -100,7 +105,8 @@ export async function downloadDbFromFirestore(dbPath: string, force = false): Pr
     if (data.version === 2 && typeof data.chunks === 'number') {
       let json = '';
       for (let i = 0; i < data.chunks; i++) {
-        const c = await getDoc(doc(db, 'backups', `database_state_chunk_${i}`));
+        const chunkId = data.generation ? chunkDocId(data.generation, i) : `database_state_chunk_${i}`;
+        const c = await getDoc(doc(db, 'backups', chunkId));
         if (!c.exists()) throw new Error(`Chunk backup mancante: ${i}/${data.chunks}`);
         json += c.data().data || '';
       }
@@ -110,6 +116,8 @@ export async function downloadDbFromFirestore(dbPath: string, force = false): Pr
     }
     if (!tables) return false;
     restoreTables(dbPath, tables);
+    lastSyncedUpdatedAt = data.updatedAt || null;
+    status.conflict = null;
     console.log('[FirestoreSync] Database restored from Firestore backup.');
     return true;
   } catch (e: any) {
@@ -127,10 +135,23 @@ export async function uploadDbToFirestore(dbPath: string, onBeforeUpload?: () =>
     if (!dbInstance) return false;
     if (!fs.existsSync(dbPath)) { status.lastError = 'Database locale non trovato'; return false; }
 
+    // Anti stale-instance guard: never overwrite a cloud snapshot
+    // newer than the base this instance last downloaded/uploaded.
+    const manifestSnap = await getDoc(doc(dbInstance, 'backups', 'database_state'));
+    const remoteUpdatedAt = manifestSnap.exists() ? (manifestSnap.data()?.updatedAt || null) : null;
+    const decision = decideUpload(remoteUpdatedAt, lastSyncedUpdatedAt);
+    if (!decision.allow) {
+      status.conflict = decision.reason;
+      status.lastError = `Conflitto sincronizzazione: ${decision.reason}`;
+      console.error('[FirestoreSync] Upload refused:', decision.reason);
+      return false;
+    }
+    status.conflict = null;
+
     const sqlite = new Database(dbPath, { readonly: true });
     const tablesList = ['clients','client_machines','technicians','articles','companies',
       'reports','report_technicians','report_days','report_items',
-      'appointments','technician_events','settings'];
+      'appointments','technician_events','settings','deleted_records'];
     const tablesData: Record<string, any[]> = {};
     for (const t of tablesList) {
       try { tablesData[t] = sqlite.prepare(`SELECT * FROM "${t}"`).all(); }
@@ -146,13 +167,16 @@ export async function uploadDbToFirestore(dbPath: string, onBeforeUpload?: () =>
 
     // Write chunks first, manifest last: a reader never sees a
     // manifest pointing at half-written chunks of a newer snapshot.
+    const generation = newGeneration();
+    const updatedAt = new Date().toISOString();
     for (let i = 0; i < chunks.length; i++) {
-      await setDoc(doc(dbInstance, 'backups', `database_state_chunk_${i}`), { data: chunks[i], index: i });
+      await setDoc(doc(dbInstance, 'backups', chunkDocId(generation, i)), { data: chunks[i], index: i, generation });
     }
     await setDoc(doc(dbInstance, 'backups', 'database_state'), {
       version: 2, chunks: chunks.length, bytes: status.lastSnapshotBytes,
-      updatedAt: new Date().toISOString(),
+      generation, updatedAt,
     });
+    lastSyncedUpdatedAt = updatedAt;
     status.lastSuccessAt = new Date().toISOString();
     status.lastError = null;
     console.log(`[FirestoreSync] Backup uploaded: ${status.lastSnapshotBytes} bytes in ${chunks.length} chunk(s).`);

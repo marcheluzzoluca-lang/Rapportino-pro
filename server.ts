@@ -644,10 +644,12 @@ async function initDatabase() {
         FROM reports r ORDER BY r.id ASC
       `).all() as any[];
       const seenReportUuids = new Map<string, number>();
-      const seenReportKeys = new Map<string, number>();
       for (const rep of allReports) {
-        const repKey = `${rep.client_id || 0}_${rep.technician_id || 0}_${(rep.description || '').trim()}_${rep.min_date || ''}`;
-        const primaryId = (rep.uuid && seenReportUuids.get(rep.uuid)) || (repKey !== '0_0__' && seenReportKeys.get(repKey));
+        // Deduplicate ONLY by UUID. Two distinct reports can legitimately
+        // share client, technician, description and date (e.g. two
+        // interventions the same day): deleting by content key at every
+        // startup made real reports disappear.
+        const primaryId = rep.uuid && seenReportUuids.get(rep.uuid);
         if (primaryId && primaryId !== rep.id) {
           db.prepare("DELETE FROM report_days WHERE report_id = ?").run(rep.id);
           db.prepare("DELETE FROM report_items WHERE report_id = ?").run(rep.id);
@@ -656,7 +658,6 @@ async function initDatabase() {
           db.prepare("DELETE FROM reports WHERE id = ?").run(rep.id);
         } else {
           if (rep.uuid) seenReportUuids.set(rep.uuid, rep.id);
-          if (repKey !== '0_0__') seenReportKeys.set(repKey, rep.id);
         }
       }
     })();
@@ -677,11 +678,10 @@ async function startServer() {
   console.log("[SERVER] Starting server initialization...");
   await initDatabase();
   console.log("[SERVER] Database ready. Initializing cloud backup monitor...");
-  try {
-    scheduleDbSync(dbPath);
-  } catch (e) {
-    console.warn("[SERVER] Error scheduling initial DB sync:", e);
-  }
+  // NOTE: no blind snapshot upload at startup. A freshly started (or
+  // stale) instance must not overwrite the cloud snapshot before it has
+  // served any write; uploads happen after writes and are guarded by
+  // the version check in firestore-sync.ts.
 
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;

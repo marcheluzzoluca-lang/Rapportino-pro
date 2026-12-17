@@ -1165,7 +1165,15 @@ export default function App() {
       }
       
       queueReportForDropbox(updatedReports[0] || reportData).catch(() => {});
-      showSnackbar('Rapportino salvato localmente (sincronizzazione automatica in corso)');
+      // Never mask a failed server save as success: the report exists
+      // ONLY on this device until sync succeeds, colleagues cannot see it.
+      setAlertConfig({
+        isOpen: true,
+        title: 'Rapportino NON salvato sul server',
+        message: `Il salvataggio sul server è fallito (${err?.message || 'errore di rete'}). ` +
+          'Il rapportino è conservato solo su questo dispositivo e verrà ritentato automaticamente: ' +
+          'finché non si sincronizza, i colleghi non lo vedono. Controlla la connessione e non cancellare i dati del browser/app.'
+      });
       
       setView('main');
       setEditingReport(null);

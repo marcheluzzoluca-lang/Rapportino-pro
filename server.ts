@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import * as XLSX from 'xlsx';
 
-import { downloadDbFromFirestore, scheduleDbSync, forceSyncDbToFirestore, getCloudSyncStatus } from './src/firestore-sync.ts';
+import { downloadDbFromFirestore, scheduleDbSync, forceSyncDbToFirestore, getCloudSyncStatus, reconcileCloudBase } from './src/firestore-sync.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -666,6 +666,17 @@ async function initDatabase() {
     console.warn("[DB] Deduplication warning:", err);
   }
 
+  // Reconcile local DB + persisted sync base with the cloud snapshot.
+  // The DB file may already exist in the deployed image (restore above
+  // skipped) while the cloud snapshot is newer, or the process may
+  // have restarted losing the in-memory base: without this, the
+  // anti-overwrite guard would refuse every upload forever.
+  try {
+    await reconcileCloudBase(dbPath);
+  } catch (reconcileErr) {
+    console.warn("[DB] Cloud reconciliation warning:", reconcileErr);
+  }
+
   // Watch for database file changes and sync to Firestore
   fs.watch(dbPath, (eventType) => {
     if (eventType === 'change') {
@@ -729,6 +740,12 @@ async function startServer() {
       try {
         const byName = db.prepare(`SELECT id FROM ${table} WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))`).get(fallbackName) as { id: number } | undefined;
         if (byName) return byName.id;
+        // Name known but not in this DB: numeric ids are NOT stable
+        // across restarts/restores, so trusting the id (or falling
+        // back to the first row) attributes the report to the wrong
+        // person. Create the record with the given name instead.
+        const created = db.prepare(`INSERT INTO ${table} (name) VALUES (?)`).run(fallbackName);
+        return created.lastInsertRowid as number;
       } catch (_) {}
     }
     const num = Number(id);
@@ -1047,7 +1064,7 @@ async function startServer() {
               const row = findByUuid.get(c.uuid) as any;
               if (row) existingId = row.id;
             }
-            if (!existingId && c.id && Number(c.id) < 1000000000000) {
+            if (!existingId && !c.uuid && c.id && Number(c.id) < 1000000000000) {
               const row = findById.get(Number(c.id)) as any;
               if (row) existingId = row.id;
             }
@@ -1093,7 +1110,7 @@ async function startServer() {
               const row = findByUuid.get(t.uuid) as any;
               if (row) existingId = row.id;
             }
-            if (!existingId && t.id && Number(t.id) < 1000000000000) {
+            if (!existingId && !t.uuid && t.id && Number(t.id) < 1000000000000) {
               const row = findById.get(Number(t.id)) as any;
               if (row) existingId = row.id;
             }
@@ -1143,7 +1160,7 @@ async function startServer() {
               const row = findByUuid.get(a.uuid) as any;
               if (row) existingId = row.id;
             }
-            if (!existingId && a.id && Number(a.id) < 1000000000000) {
+            if (!existingId && !a.uuid && a.id && Number(a.id) < 1000000000000) {
               const row = findById.get(Number(a.id)) as any;
               if (row) existingId = row.id;
             }
@@ -1194,7 +1211,7 @@ async function startServer() {
               const row = findClientByUuid.get(cl.uuid) as any;
               if (row) clientId = row.id;
             }
-            if (!clientId && cl.id && Number(cl.id) < 1000000000000) {
+            if (!clientId && !cl.uuid && cl.id && Number(cl.id) < 1000000000000) {
               const row = findClientById.get(Number(cl.id)) as any;
               if (row) clientId = row.id;
             }
@@ -1279,7 +1296,13 @@ async function startServer() {
               const row = findReportByUuid.get(rep.uuid) as any;
               if (row) reportId = row.id;
             }
-            if (!reportId && rep.id && Number(rep.id) > 0 && Number(rep.id) < 1000000000000) {
+            // NEVER match by numeric id when the incoming report has
+            // a UUID unknown to this DB: numeric ids are reassigned
+            // after restarts/restores, so the id may now belong to a
+            // different report (e.g. a colleague's new report
+            // overwriting Luca's, name included). Unknown UUID = new
+            // report, insert it.
+            if (!reportId && !rep.uuid && rep.id && Number(rep.id) > 0 && Number(rep.id) < 1000000000000) {
               const row = findReportById.get(Number(rep.id)) as any;
               if (row) reportId = row.id;
             }
@@ -3063,7 +3086,19 @@ const getValue = (row: any, keys: (string | undefined)[]) => {
 
         let actualReportId = reportId;
         let info = { changes: 0 };
-        if (reportId > 0 && reportId < 1000000000000) {
+        // ID collision guard: if the row at this numeric id has a
+        // different UUID, it is a different report (ids are
+        // reassigned after restarts/restores): never overwrite it.
+        // Fall through to UUID lookup / insert as a new report.
+        let idCollision = false;
+        if (reportData.uuid && reportId > 0 && reportId < 1000000000000) {
+          const existingRow = db.prepare("SELECT uuid FROM reports WHERE id = ?").get(reportId) as any;
+          if (existingRow && existingRow.uuid && existingRow.uuid !== reportData.uuid) {
+            idCollision = true;
+            console.warn(`[PUT /api/reports/${reportId}] UUID mismatch (existing ${existingRow.uuid} vs incoming ${reportData.uuid}): inserting as new report instead of overwriting`);
+          }
+        }
+        if (!idCollision && reportId > 0 && reportId < 1000000000000) {
           info = db.prepare(`
             UPDATE reports 
             SET client_id = ?, technician_id = ?, machine_id = ?, company_id = ?, description = ?, description_en = ?, description_es = ?, signature_client = ?, signature_tech = ?, client_km = ?, extra_km = ?, uuid = COALESCE(?, uuid)

@@ -1155,6 +1155,10 @@ export default function App() {
         const tempId = -Math.floor(Date.now() + Math.random() * 1000);
         const newReport = {
           ...reportData,
+          // True unique identity from birth: numeric ids are
+          // reassigned after server restarts/restores and must never
+          // be the only thing identifying a report.
+          uuid: reportData.uuid || (crypto.randomUUID ? crypto.randomUUID() : `rep_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`),
           id: tempId,
           _is_new: true,
           client_name: clients.find(c => c.id.toString() === reportData.client_id.toString())?.name || '',

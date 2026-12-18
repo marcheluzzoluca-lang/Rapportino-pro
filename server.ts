@@ -109,6 +109,30 @@ export function recordDeletion(entity: string, id: number | null, uuid?: string 
   }
 }
 
+// A deletion tombstone must be honoured by EVERY write path, not
+// only by the merge: a stale client (old tab/phone cache) that saves
+// or syncs a report deleted elsewhere must never resurrect it.
+// Match by UUID when present; numeric id only when no UUID is given
+// (ids are reassigned after restores and may belong to a new record).
+export function isRecordDeleted(entity: string, id?: number | null, uuid?: string | null): boolean {
+  try {
+    if (!db) return false;
+    if (uuid) {
+      const row = db.prepare(
+        "SELECT id FROM deleted_records WHERE entity = ? AND LOWER(TRIM(record_uuid)) = LOWER(TRIM(?)) LIMIT 1"
+      ).get(entity, uuid) as any;
+      return !!row;
+    }
+    if (id !== undefined && id !== null && Number(id) > 0) {
+      const row = db.prepare(
+        "SELECT id FROM deleted_records WHERE entity = ? AND record_id = ? LIMIT 1"
+      ).get(entity, Number(id)) as any;
+      return !!row;
+    }
+    return false;
+  } catch { return false; }
+}
+
 export function checkpointDatabase() {
   try {
     if (db) {
@@ -723,7 +747,7 @@ async function startServer() {
 
   app.get("/api/deleted-records", (req, res) => {
     try {
-      const records = db.prepare("SELECT * FROM deleted_records ORDER BY id DESC LIMIT 500").all();
+      const records = db.prepare("SELECT * FROM deleted_records ORDER BY id DESC LIMIT 5000").all();
       res.json(records);
     } catch (e: any) {
       res.json([]);
@@ -1059,6 +1083,7 @@ async function startServer() {
 
           for (const c of companies) {
             if (!c || !c.name) continue;
+            if (isRecordDeleted('companies', c.uuid ? null : c.id, c.uuid)) continue;
             let existingId: number | null = null;
             if (c.uuid) {
               const row = findByUuid.get(c.uuid) as any;
@@ -1105,6 +1130,7 @@ async function startServer() {
 
           for (const t of technicians) {
             if (!t || !t.name) continue;
+            if (isRecordDeleted('technicians', t.uuid ? null : t.id, t.uuid)) continue;
             let existingId: number | null = null;
             if (t.uuid) {
               const row = findByUuid.get(t.uuid) as any;
@@ -1155,6 +1181,7 @@ async function startServer() {
 
           for (const a of articles) {
             if (!a || !a.code) continue;
+            if (isRecordDeleted('articles', a.uuid ? null : a.id, a.uuid)) continue;
             let existingId: number | null = null;
             if (a.uuid) {
               const row = findByUuid.get(a.uuid) as any;
@@ -1206,6 +1233,7 @@ async function startServer() {
 
           for (const cl of clients) {
             if (!cl || !cl.name) continue;
+            if (isRecordDeleted('clients', cl.uuid ? null : cl.id, cl.uuid)) continue;
             let clientId: number | null = null;
             if (cl.uuid) {
               const row = findClientByUuid.get(cl.uuid) as any;
@@ -1290,6 +1318,8 @@ async function startServer() {
 
           for (const rep of reports) {
             if (!rep || (!rep.id && !rep.client_id && !rep.description)) continue;
+            // Never resurrect a deleted report from a stale client cache.
+            if (isRecordDeleted('reports', rep.uuid ? null : rep.id, rep.uuid)) continue;
 
             let reportId: number | null = null;
             if (rep.uuid) {
@@ -2934,6 +2964,12 @@ const getValue = (row: any, keys: (string | undefined)[]) => {
   app.post("/api/reports", async (req, res) => {
     try {
       const { uuid, client_id, technician_id, technician_ids, machine_id, company_id, description, description_en, description_es, signature_client, signature_tech, client_km, extra_km, days, items, client_name, technician_name } = req.body;
+      // A report deleted on any device stays deleted: a stale client
+      // re-saving it must not resurrect it (wrong name included).
+      if (uuid && isRecordDeleted('reports', null, uuid) &&
+          !db.prepare("SELECT id FROM reports WHERE uuid = ?").get(uuid)) {
+        return res.json({ success: true, deleted: true, message: 'Rapportino già cancellato: salvataggio ignorato.' });
+      }
       
       const insertReport = db.transaction((reportData, reportDays, reportItems) => {
         const validatedClientId = safeId(reportData.client_id, 'clients', false, client_name);
@@ -3064,7 +3100,17 @@ const getValue = (row: any, keys: (string | undefined)[]) => {
     try {
       const { uuid, client_id, technician_id, technician_ids, machine_id, company_id, description, description_en, description_es, signature_client, signature_tech, client_km, extra_km, days, items, client_name, technician_name } = req.body;
       const reportId = parseInt(req.params.id, 10);
-      
+      // Same anti-resurrection guard for updates: if this report was
+      // deleted and no longer exists, do NOT insert it again below.
+      if (isRecordDeleted('reports', uuid ? null : reportId, uuid || null)) {
+        const stillThere = uuid
+          ? db.prepare("SELECT id FROM reports WHERE uuid = ?").get(uuid)
+          : db.prepare("SELECT id FROM reports WHERE id = ?").get(reportId);
+        if (!stillThere) {
+          return res.json({ success: true, deleted: true, message: 'Rapportino già cancellato: salvataggio ignorato.' });
+        }
+      }
+
       const updateReport = db.transaction((reportData, reportDays, reportItems) => {
         const validatedClientId = safeId(reportData.client_id, 'clients', false, client_name);
         const validatedTechId = safeId(reportData.technician_id, 'technicians', false, technician_name);

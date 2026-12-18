@@ -207,8 +207,16 @@ export function mergeRemoteIntoLocal(dbPath: string, remote: Record<string, any[
           deletedUuids.get(row.entity)!.add(String(row.record_uuid).toLowerCase());
         }
       }
-      const isDeleted = (table: string, uuid: any): boolean =>
-        !!uuid && (deletedUuids.get(table)?.has(String(uuid).toLowerCase()) ?? false);
+      const deletedIds = new Map<string, Set<number>>();
+      for (const row of [...localRows('deleted_records'), ...(remote.deleted_records || [])]) {
+        if (!row.record_uuid && row.record_id !== null && row.record_id !== undefined && Number(row.record_id) > 0) {
+          if (!deletedIds.has(row.entity)) deletedIds.set(row.entity, new Set());
+          deletedIds.get(row.entity)!.add(Number(row.record_id));
+        }
+      }
+      const isDeleted = (table: string, uuid: any, id?: any): boolean =>
+        (!!uuid && (deletedUuids.get(table)?.has(String(uuid).toLowerCase()) ?? false)) ||
+        (!uuid && id !== undefined && id !== null && (deletedIds.get(table)?.has(Number(id)) ?? false));
 
       // id maps remote id -> local id, per table
       const idMap = new Map<string, Map<number, number>>();
@@ -242,7 +250,7 @@ export function mergeRemoteIntoLocal(dbPath: string, remote: Record<string, any[
 
       // Apply deletions to local copies first.
       for (const r of local) {
-        if (isDeleted(table, r.uuid)) {
+        if (isDeleted(table, r.uuid, r.id)) {
           sqlite.prepare(`DELETE FROM "${table}" WHERE id = ?`).run(r.id);
           deletedApplied++;
           if (r.uuid) byUuid.delete(String(r.uuid).toLowerCase());
@@ -251,7 +259,7 @@ export function mergeRemoteIntoLocal(dbPath: string, remote: Record<string, any[
       }
 
       for (const row of remote[table] || []) {
-        if (isDeleted(table, row.uuid)) continue;
+        if (isDeleted(table, row.uuid, row.id)) continue;
         const existing = (row.uuid && byUuid.get(String(row.uuid).toLowerCase())) ||
           (naturalKey(table, row) ? byNatural.get(naturalKey(table, row)!) : undefined) ||
           (!row.uuid && row.id !== undefined ? byId.get(Number(row.id)) : undefined);
@@ -316,6 +324,11 @@ export function mergeRemoteIntoLocal(dbPath: string, remote: Record<string, any[
           return stableStringify(rest);
         }));
         for (const row of remote[table] || []) {
+          if ('report_id' in row) {
+            const parent = (remote.reports || []).find((r: any) => Number(r.id) === Number(row.report_id));
+            if (parent && isDeleted('reports', parent.uuid, parent.id)) continue;
+            if (!parent && isDeleted('reports', null, row.report_id)) continue;
+          }
           const { id: _remoteId, ...rest } = row;
           for (const [col, parent] of Object.entries(remap)) {
             if (col in rest) rest[col] = mapId(parent, rest[col]);

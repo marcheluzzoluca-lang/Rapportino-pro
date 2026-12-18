@@ -1109,6 +1109,18 @@ export default function App() {
       }
 
       const resData = await response.json();
+      if (resData.deleted) {
+        // Deleted on another device: drop the stale local copy too,
+        // never keep showing (or re-saving) it.
+        setReports(prev => prev.filter(r =>
+          !(reportData.uuid && r.uuid === reportData.uuid) &&
+          !(editingReport && r.id === editingReport.id)));
+        setView('main'); setEditingReport(null); setActiveTab('reports');
+        setAlertConfig({ isOpen: true, title: 'Rapportino cancellato',
+          message: 'Questo rapportino era già stato cancellato (forse da un altro dispositivo): non è stato ripristinato.' });
+        await fetchData();
+        return;
+      }
       const savedReport = resData.report;
 
       if (savedReport) {
